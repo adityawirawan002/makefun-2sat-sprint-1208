@@ -4,14 +4,16 @@ Reads /input/<id>.in and writes one line per instance to /output/<id>.out;
 standard input and output are never used.
 
 Method: Tarjan's SCC over the implication graph.  Literal v is node 2*(v-1)
-when v > 0 and 2*(-v-1)+1 when v < 0; a clause (a OR b) adds the edges
-NOT a -> b and NOT b -> a.  A formula is unsatisfiable exactly when some
-variable's two literals lie in one strongly connected component.
+when v > 0 and 2*(-v-1)+1 when v < 0, so a literal's complement is node ^ 1
+and a clause (a OR b) adds the edges NOT a -> b and NOT b -> a.  A formula is
+unsatisfiable exactly when some variable's two literals share a component.
 
-The graph is held in three flat int lists -- head, to, nxt -- the linked-list
-(adjacency-list) form, built in one pass over the clauses with no degree count,
-no prefix sums and no per-node list objects.  The DFS keeps its edge cursor in
-one `it` array, so a stack frame is a bare int.
+The graph is held in three flat int lists -- head, to, nxt -- so a node costs
+no list object, and the clause pass writes them directly.  The DFS is
+recursive (the shape the kit's reference solver uses) on a 1M-deep limit, so
+the 2,000-deep chains are safe.  A component is numbered from 1, letting the
+"still on the DFS stack" test be one compare against 0 rather than two array
+reads.
 """
 import os
 import sys
@@ -19,9 +21,8 @@ import sys
 
 def solve(data):
     v = list(map(int, data.split()))   # bytes tokens are converted once, in C
-    p = 0
-    t = v[0]
     p = 1
+    t = v[0]
     out = []
     for _ in range(t):
         n = v[p]
@@ -31,10 +32,10 @@ def solve(data):
         head = [-1] * n2
         to = [0] * (m + m)
         nxt = [0] * (m + m)
-        unit = bytearray(n2)
         bad = False
         k = 0
-        for _ in range(m):
+        end = p + m + m
+        while p < end:
             a = v[p]
             b = v[p + 1]
             p += 2
@@ -51,9 +52,17 @@ def solve(data):
                 cb = -b - b - 2
                 nb = cb + 1
             if ca == cb:
-                if unit[na]:
-                    bad = True
-                unit[ca] = 1
+                # (a OR a) forces a; (a OR a) twice over is the only way a
+                # duplicate unit clause can be a contradiction on its own
+                to[k] = nb
+                nxt[k] = head[ca]
+                head[ca] = k
+                k += 1
+                to[k] = na
+                nxt[k] = head[cb]
+                head[cb] = k
+                k += 1
+                continue
             to[k] = nb
             nxt[k] = head[ca]
             head[ca] = k
@@ -62,17 +71,12 @@ def solve(data):
             nxt[k] = head[cb]
             head[cb] = k
             k += 1
-        if bad:
-            out.append("UNSAT")
-            continue
-        # recursive Tarjan (the shape the kit's reference solver uses); the DFS
-        # runs on a 64 MB stack in a thread, so the 2,000-deep chains are safe
         index = [-1] * n2
         low = [0] * n2
-        comp = [-1] * n2
+        comp = [0] * n2
         stk = []
         idx = 0
-        ncomp = 0
+        ncomp = 1
 
         def dfs(u):
             nonlocal idx, ncomp
@@ -87,7 +91,7 @@ def solve(data):
                     lw = low[w]
                     if lw < low[u]:
                         low[u] = lw
-                elif comp[w] < 0:
+                elif comp[w] == 0:
                     iw = index[w]
                     if iw < low[u]:
                         low[u] = iw
@@ -117,13 +121,16 @@ def main():
     if not names:
         return
     name = names[0]
-    with open("/input/" + name, "rb") as f:
-        data = f.read()
+    fd = os.open("/input/" + name, os.O_RDONLY)
+    data = os.read(fd, 1 << 21)
+    os.close(fd)
     lines = solve(data)
-    with open("/output/" + name[:-3] + ".out", "w") as f:
-        f.write("\n".join(lines))
-        f.write("\n")
+    fd = os.open("/output/" + name[:-3] + ".out",
+                 os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+    os.write(fd, ("\n".join(lines) + "\n").encode())
+    os.close(fd)
 
 
 sys.setrecursionlimit(1 << 20)
 main()
+os._exit(0)
