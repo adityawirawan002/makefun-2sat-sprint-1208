@@ -42,12 +42,8 @@ import sys
 gc.disable()
 
 TOK = {}
-for _i in range(1, 2001):
-    TOK[str(_i).encode()] = _i + _i - 2
-    TOK[str(-_i).encode()] = _i + _i - 1
 GET = TOK.__getitem__
 XOR = [i ^ 1 for i in range(4096)]
-del _i, TOK
 
 BUDGET = 120000
 
@@ -98,14 +94,22 @@ def solve(data):
     t = int(toks[0])
     p = 1
     out = []
-    pool = [[] for _ in range(4000)]
+    pool = []
     budget = BUDGET
+    maxt = 0
     for _ in range(t):
         n = int(toks[p])
         m = int(toks[p + 1])
         p += 2
         n2 = n + n
         end = p + m + m
+        if n > maxt:
+            for i in range(maxt + 1, n + 1):
+                s = str(i).encode()
+                TOK[s] = i + i - 2
+                TOK[b"-" + s] = i + i - 1
+            maxt = n
+            pool.extend([[] for _ in range(n2 - len(pool))])
         A = list(map(GET, toks[p:end:2]))
         B = list(map(GET, toks[p + 1:end:2]))
         p = end
