@@ -29,11 +29,12 @@ which is linear in nodes plus edges, so the worst case stays bounded.
 
 The token table maps a decimal byte token straight to its node id, so the
 clause pass never converts to int or branches on sign; a 4096-entry table does
-the complement.  One 4000-slot list-of-lists adjacency pool is reused across
-all instances of the batch (cleared per instance) instead of reallocating, and
-the process leaves through os._exit(0) so interpreter teardown is not charged
-to the test.  Garbage collection is off: the whole run allocates a few MB and
-nothing is cyclic.
+the complement.  Both the table and one list-of-lists adjacency pool grow
+lazily to the largest N seen so far and are reused across the batch (the pool
+cleared per instance) instead of being rebuilt, so a small test does not pay
+for the 2,000-variable worst case.  The process leaves through os._exit(0) so
+interpreter teardown is not charged to the test, and garbage collection is off:
+the whole run allocates a few MB and nothing is cyclic.
 """
 import gc
 import os
