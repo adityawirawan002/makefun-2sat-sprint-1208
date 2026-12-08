@@ -3,116 +3,178 @@
 Reads /input/<id>.in and writes one line per instance to /output/<id>.out;
 standard input and output are never used.
 
-Method: Tarjan's SCC over the implication graph.  Literal v is node 2*(v-1)
-when v > 0 and 2*(-v-1)+1 when v < 0, so a literal's complement is node ^ 1
-and a clause (a OR b) adds the edges NOT a -> b and NOT b -> a.  A formula is
-unsatisfiable exactly when some variable's two literals share a component.
+Method: bounded unit propagation with rollback (the limited-backtracking
+algorithm of Even, Itai and Shamir, 1976), with Tarjan's SCC as a lazy
+fallback.  Literal v is node 2*(v-1) when v > 0 and 2*(-v-1)+1 when v < 0, so
+a literal's complement is node ^ 1 and a clause (a OR b) adds NOT a -> b and
+NOT b -> a.
 
-The graph is held in three flat int lists -- head, to, nxt -- so a node costs
-no list object, and the clause pass writes them directly.  The DFS is
-recursive (the shape the kit's reference solver uses) on a 1M-deep limit, so
-the 2,000-deep chains are safe.  A component is numbered from 1, letting the
-"still on the DFS stack" test be one compare against 0 rather than two array
-reads.
+Soundness.  Propagation from a literal l follows implications and assigns
+every literal reachable from l; it fails on reaching a literal already forced
+false.  If it fails, every model of the clauses so far has NOT l, so l is
+rolled back and NOT l is propagated instead; if that fails too, the formula is
+UNSAT.  If it succeeds, the closure of l is committed.  Committing is safe:
+if M is a model that does not satisfy the closure, flipping the closure's
+literals to true keeps every clause true (a clause with both literals outside
+the closure is untouched, and a clause with one literal in the closure has its
+other literal in the closure by closure under implication), so a model exists
+with the closure true whenever one exists at all.  Hence the committed
+partial assignment never turns a SAT formula into UNSAT, and a double failure
+is a genuine contradiction.
+
+Cost.  Every variable is tried at most twice and each propagation visits each
+literal at most once, so a test costs O(visits) with visits capped by a global
+budget.  When the budget runs out the remaining instances go to Tarjan's SCC,
+which is linear in nodes plus edges, so the worst case stays bounded.
+
+The token table maps a decimal byte token straight to its node id, so the
+clause pass never converts to int or branches on sign; a 4096-entry table does
+the complement.  One 4000-slot list-of-lists adjacency pool is reused across
+all instances of the batch (cleared per instance) instead of reallocating, and
+the process leaves through os._exit(0) so interpreter teardown is not charged
+to the test.  Garbage collection is off: the whole run allocates a few MB and
+nothing is cyclic.
 """
+import gc
 import os
 import sys
 
+gc.disable()
+
+TOK = {}
+for _i in range(1, 2001):
+    TOK[str(_i).encode()] = _i + _i - 2
+    TOK[str(-_i).encode()] = _i + _i - 1
+GET = TOK.__getitem__
+XOR = [i ^ 1 for i in range(4096)]
+del _i, TOK
+
+BUDGET = 120000
+
+
+def tarjan(adj, n2):
+    """True when no variable has both literals in one SCC (linear time)."""
+    index = [-1] * n2
+    low = [0] * n2
+    comp = [0] * n2
+    stk = []
+    idx = 0
+    ncomp = 1
+
+    def dfs(u):
+        nonlocal idx, ncomp
+        index[u] = low[u] = idx
+        idx += 1
+        stk.append(u)
+        for w in adj[u]:
+            if index[w] < 0:
+                dfs(w)
+                lw = low[w]
+                if lw < low[u]:
+                    low[u] = lw
+            elif comp[w] == 0:
+                iw = index[w]
+                if iw < low[u]:
+                    low[u] = iw
+        if low[u] == index[u]:
+            while True:
+                w = stk.pop()
+                comp[w] = ncomp
+                if w == u:
+                    break
+            ncomp += 1
+
+    for r in range(n2):
+        if index[r] < 0:
+            dfs(r)
+    for x in range(0, n2, 2):
+        if comp[x] == comp[x + 1]:
+            return False
+    return True
+
 
 def solve(data):
-    v = list(map(int, data.split()))   # bytes tokens are converted once, in C
+    toks = data.split()
+    t = int(toks[0])
     p = 1
-    t = v[0]
     out = []
+    pool = [[] for _ in range(4000)]
+    budget = BUDGET
     for _ in range(t):
-        n = v[p]
-        m = v[p + 1]
+        n = int(toks[p])
+        m = int(toks[p + 1])
         p += 2
         n2 = n + n
-        head = [-1] * n2
-        to = [0] * (m + m)
-        nxt = [0] * (m + m)
-        bad = False
-        k = 0
         end = p + m + m
-        while p < end:
-            a = v[p]
-            b = v[p + 1]
-            p += 2
-            if a > 0:
-                na = a + a - 2
-                ca = na + 1
-            else:
-                ca = -a - a - 2
-                na = ca + 1
-            if b > 0:
-                nb = b + b - 2
-                cb = nb + 1
-            else:
-                cb = -b - b - 2
-                nb = cb + 1
-            if ca == cb:
-                # (a OR a) forces a; (a OR a) twice over is the only way a
-                # duplicate unit clause can be a contradiction on its own
-                to[k] = nb
-                nxt[k] = head[ca]
-                head[ca] = k
-                k += 1
-                to[k] = na
-                nxt[k] = head[cb]
-                head[cb] = k
-                k += 1
-                continue
-            to[k] = nb
-            nxt[k] = head[ca]
-            head[ca] = k
-            k += 1
-            to[k] = na
-            nxt[k] = head[cb]
-            head[cb] = k
-            k += 1
-        index = [-1] * n2
-        low = [0] * n2
-        comp = [0] * n2
-        stk = []
-        idx = 0
-        ncomp = 1
+        A = list(map(GET, toks[p:end:2]))
+        B = list(map(GET, toks[p + 1:end:2]))
+        p = end
+        adj = pool
+        X = XOR
+        for a, b in zip(A, B):
+            adj[X[a]].append(b)
+            adj[X[b]].append(a)
 
-        def dfs(u):
-            nonlocal idx, ncomp
-            index[u] = low[u] = idx
-            idx += 1
-            stk.append(u)
-            e = head[u]
-            while e >= 0:
-                w = to[e]
-                if index[w] < 0:
-                    dfs(w)
-                    lw = low[w]
-                    if lw < low[u]:
-                        low[u] = lw
-                elif comp[w] == 0:
-                    iw = index[w]
-                    if iw < low[u]:
-                        low[u] = iw
-                e = nxt[e]
-            if low[u] == index[u]:
-                while True:
-                    w = stk.pop()
-                    comp[w] = ncomp
-                    if w == u:
+        ok = True
+        if budget > 0:
+            val = [0] * n2
+            nxt = 0
+            while nxt < n2:
+                x = nxt
+                nxt += 2
+                val[x] = 1
+                val[x ^ 1] = 2
+                tr = [x]
+                dead = False
+                for u in tr:
+                    for w in adj[u]:
+                        s = val[w]
+                        if s == 0:
+                            val[w] = 1
+                            val[w ^ 1] = 2
+                            tr.append(w)
+                        elif s == 2:
+                            dead = True
+                            break
+                    if dead:
                         break
-                ncomp += 1
+                budget -= len(tr)
+                if dead:
+                    for u in tr:
+                        val[u] = 0
+                        val[u ^ 1] = 0
+                    y = x ^ 1
+                    val[y] = 1
+                    val[x] = 2
+                    tr = [y]
+                    dead = False
+                    for u in tr:
+                        for w in adj[u]:
+                            s = val[w]
+                            if s == 0:
+                                val[w] = 1
+                                val[w ^ 1] = 2
+                                tr.append(w)
+                            elif s == 2:
+                                dead = True
+                                break
+                        if dead:
+                            break
+                    budget -= len(tr)
+                    if dead:
+                        ok = False
+                        break
+                if budget < 0:
+                    ok = tarjan(adj, n2)
+                    break
+                while nxt < n2 and val[nxt]:
+                    nxt += 2
+        else:
+            ok = tarjan(adj, n2)
 
-        for r in range(n2):
-            if index[r] < 0:
-                dfs(r)
-        sat = True
-        for x in range(0, n2, 2):
-            if comp[x] == comp[x + 1]:
-                sat = False
-                break
-        out.append("SAT" if sat else "UNSAT")
+        for u in range(n2):
+            pool[u].clear()
+        out.append("SAT" if ok else "UNSAT")
     return out
 
 
@@ -122,8 +184,14 @@ def main():
         return
     name = names[0]
     fd = os.open("/input/" + name, os.O_RDONLY)
-    data = os.read(fd, 1 << 21)
+    chunks = []
+    while True:
+        b = os.read(fd, 1 << 20)
+        if not b:
+            break
+        chunks.append(b)
     os.close(fd)
+    data = chunks[0] if len(chunks) == 1 else b"".join(chunks)
     lines = solve(data)
     fd = os.open("/output/" + name[:-3] + ".out",
                  os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
