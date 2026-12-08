@@ -34,6 +34,19 @@ the worst case: past it the remaining instances go to Tarjan's SCC, which is
 linear in nodes plus edges. On the kit's packs propagation settles everything
 and the SCC pass is never entered.
 
+Four tables keep the hot loops free of work the interpreter can do once:
+
+* the token table maps a decimal byte token straight to its node id, so the
+  clause pass never converts to `int` or branches on sign;
+* the complement table maps node `u` to `u ^ 1` without allocating a new `int`
+  on every assignment (propagation stores the complement of each literal);
+* a third table holds the *complement* of each node's adjacency list, so the
+  clause pass writes `NEG[a].append(b)` for the edge `NOT a -> b` — one index
+  instead of two;
+* the pool and that table grow lazily to the largest `N` seen and are reused
+  for the whole batch, and clearing between instances runs in C through
+  `any(map(list.clear, ...))` rather than as `2N` interpreted calls.
+
 I/O is direct: `os.listdir`, then `os.open`/`os.read`/`os.close` for the case
 and `os.open`/`os.write`/`os.close` for the answer. The process leaves through
 `os._exit(0)` so interpreter teardown is not charged to the test.
@@ -62,6 +75,25 @@ runs net of a do-nothing entry.
   recursive one, whose frames are C-level calls.
 * **`gc.disable()`:** saves 4 ms of the build pass; nothing in the run is
   cyclic.
+* **Bound-method token table** (`TOK[s] = (node, pool[node^1].append)`, then
+  `for (a, fa), (b, fb) in zip(it, it): fa(b); fb(a)`): 15–40% *slower*. The
+  tuple unpack and the bound-method call cost more than the two list indexes
+  it saves, and `itertools.islice` + `map` was 25–100% slower than two strided
+  slices, so the two-slice form stays.
+* **`int()` then a signed index table** (`T[v + 2000]`): 29–67% slower. On
+  short byte tokens `dict.__getitem__` already beats `int()` plus an index.
+* **`decode()` once, then a `str`-keyed table:** the decode+split alone costs
+  more than the lookup saves, so the bytes table stays.
+* **16 KB / 32 KB / 64 KB chunked `os.read`:** 2–3x slower than one 1 MiB
+  read. The file is page-cached and each extra call is pure overhead.
+* **`bytearray` values, single-store values, or an explicit trail array with a
+  top pointer in propagation:** 35–68% slower, and skipping untouched
+  variables does not help (97.6% of variables are touched on `p1-practice`,
+  100% on the dense shapes).
+* **A `NEG` table rebuilt per instance** (`[pool[u ^ 1] for u in range(2*n)]`):
+  that is an O(N) pass per instance and loses the win; the table must be
+  grown once and reused. Likewise `del lst[:]` or `lst = []` per node is
+  slower than `any(map(list.clear, pool[:n2]))`.
 
 ## Verification
 
@@ -90,13 +122,21 @@ runs net of a do-nothing entry.
 
 End to end, `python3.13 main.py`:
 
-| case | v1 | v2 (Tarjan) | v3 |
-|---|---|---|---|
-| `p1-practice` (64 instances) | 72.8 ms | 65.0 ms | **31.0 ms** |
-| `p2-chains` (10 x N=2000) | 77.2 ms | 67.4 ms | **35.2 ms** |
-| `4 x N=2000 M=12000` | — | 95.9 ms | **38.1 ms** |
-| `64 x N=625` | — | 84.7 ms | **44.8 ms** |
+| case | v1 | v2 (Tarjan) | v3 | v4 |
+|---|---|---|---|---|
+| `p1-practice` (64 instances) | 72.8 ms | 65.0 ms | 31.0 ms | **27.5 ms** |
+| `p2-chains` (10 x N=2000) | 77.2 ms | 67.4 ms | 35.2 ms | **33.5 ms** |
+| `4 x N=2000 M=12000` | — | 95.9 ms | 38.1 ms | **34.3 ms** |
+| `64 x N=625` | — | 84.7 ms | 44.8 ms | **41.6 ms** |
 
-A do-nothing `python3.13 -c pass` costs about 13.6 ms in this sandbox. The v3
-split on `p1-practice` is roughly 4 ms read+split, 8 ms token lookup, 15 ms
-graph build and 4 ms propagation.
+Those are v3-vs-v4 net CPU medians from 45 interleaved paired rounds per case
+in `python:3.13-slim` under `--cpus=1 --memory=1024m`, each run forked as
+`python3 -P -s main.py` with the container's `cpu.stat` read around fork and
+wait, so interpreter start-up is inside the window. The null control (a
+do-nothing entry) measured 14.1 ms in the same session. v4 is 3.8–6.8% faster
+net on all four shapes (p1 −6.8%, b64 −6.0%, big4 −4.9%, p2 −3.8%) and
+unchanged on `ex1-brief` (N=3, where start-up dominates).
+
+The v3 split on `p1-practice` is roughly 4 ms read+split, 7 ms token lookup,
+5 ms graph build and 4 ms propagation, plus 2 ms to clear the pool; v4 removes
+the per-instance index pass in the build and moves the clear into C.

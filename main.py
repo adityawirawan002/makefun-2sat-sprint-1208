@@ -23,18 +23,25 @@ partial assignment never turns a SAT formula into UNSAT, and a double failure
 is a genuine contradiction.
 
 Cost.  Every variable is tried at most twice and each propagation visits each
-literal at most once, so a test costs O(visits) with visits capped by a global
-budget.  When the budget runs out the remaining instances go to Tarjan's SCC,
-which is linear in nodes plus edges, so the worst case stays bounded.
+literal at most once, so a test costs O(visits) with a global budget.  When
+the budget runs out the remaining instances go to Tarjan's SCC, which is
+linear in nodes plus edges, so the worst case stays bounded.
 
+Four tables keep the hot loops free of work that the interpreter can do once.
 The token table maps a decimal byte token straight to its node id, so the
-clause pass never converts to int or branches on sign; a 4096-entry table does
-the complement.  Both the table and one list-of-lists adjacency pool grow
-lazily to the largest N seen so far and are reused across the batch (the pool
-cleared per instance) instead of being rebuilt, so a small test does not pay
-for the 2,000-variable worst case.  The process leaves through os._exit(0) so
-interpreter teardown is not charged to the test, and garbage collection is off:
-the whole run allocates a few MB and nothing is cyclic.
+clause pass never converts to int or branches on sign.  The complement table
+maps node u to u ^ 1 without allocating a new int on every assignment, which
+matters because propagation stores the complement of each literal it assigns.
+A third table holds the *complement* of each node's adjacency list, so the
+clause pass writes `NEG[a].append(b)` for the edge NOT a -> b and needs one
+index instead of two.  That table and the adjacency pool grow lazily to the
+largest N seen and are reused for the whole batch.  Clearing between
+instances goes through `any(map(list.clear, ...))`, which runs the clear in C
+rather than as 2N interpreted calls.
+
+The process leaves through os._exit(0) so interpreter teardown is not charged
+to the test, and garbage collection is off: the whole run allocates a few MB
+and nothing is cyclic.
 """
 import gc
 import os
@@ -96,6 +103,7 @@ def solve(data):
     p = 1
     out = []
     pool = []
+    neg = []
     budget = BUDGET
     maxt = 0
     for _ in range(t):
@@ -110,33 +118,37 @@ def solve(data):
                 TOK[s] = i + i - 2
                 TOK[b"-" + s] = i + i - 1
             maxt = n
+            # Grow the pool to 2N first, then mirror each list's complement:
+            # neg[u] is the list of u ^ 1, so both indices exist when read.
             pool.extend([[] for _ in range(n2 - len(pool))])
+            for i in range(len(neg), n2):
+                neg.append(pool[i ^ 1])
         A = list(map(GET, toks[p:end:2]))
         B = list(map(GET, toks[p + 1:end:2]))
         p = end
-        adj = pool
-        X = XOR
+        N = neg
         for a, b in zip(A, B):
-            adj[X[a]].append(b)
-            adj[X[b]].append(a)
+            N[a].append(b)
+            N[b].append(a)
 
         ok = True
         if budget > 0:
             val = [0] * n2
             nxt = 0
+            X = XOR
             while nxt < n2:
                 x = nxt
                 nxt += 2
                 val[x] = 1
-                val[x ^ 1] = 2
+                val[X[x]] = 2
                 tr = [x]
                 dead = False
                 for u in tr:
-                    for w in adj[u]:
+                    for w in pool[u]:
                         s = val[w]
                         if s == 0:
                             val[w] = 1
-                            val[w ^ 1] = 2
+                            val[X[w]] = 2
                             tr.append(w)
                         elif s == 2:
                             dead = True
@@ -147,18 +159,18 @@ def solve(data):
                 if dead:
                     for u in tr:
                         val[u] = 0
-                        val[u ^ 1] = 0
-                    y = x ^ 1
+                        val[X[u]] = 0
+                    y = X[x]
                     val[y] = 1
                     val[x] = 2
                     tr = [y]
                     dead = False
                     for u in tr:
-                        for w in adj[u]:
+                        for w in pool[u]:
                             s = val[w]
                             if s == 0:
                                 val[w] = 1
-                                val[w ^ 1] = 2
+                                val[X[w]] = 2
                                 tr.append(w)
                             elif s == 2:
                                 dead = True
@@ -170,15 +182,14 @@ def solve(data):
                         ok = False
                         break
                 if budget < 0:
-                    ok = tarjan(adj, n2)
+                    ok = tarjan(pool, n2)
                     break
                 while nxt < n2 and val[nxt]:
                     nxt += 2
         else:
-            ok = tarjan(adj, n2)
+            ok = tarjan(pool, n2)
 
-        for u in range(n2):
-            pool[u].clear()
+        any(map(list.clear, pool[:n2]))
         out.append("SAT" if ok else "UNSAT")
     return out
 
