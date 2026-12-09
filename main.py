@@ -15,9 +15,11 @@ for the full pass.
 
 Parsing keeps a 16 KB sliding token window.  Clause tokens are resolved by one
 C-level map(dict.__getitem__) and paired with zip(it, it), so the clause pass
-has no per-token branches.  A variable with no outgoing edge is committed at
-once, and a one-edge closure whose target has none is committed without
-building a trace list; everything else runs the full closure.
+has no per-token branches.  If either side of a variable's implication pair has
+no outgoing edge, skew symmetry makes one literal pure and its negation
+unreachable, so the pair is skipped.  A one-edge closure whose target has none
+is committed without building a trace list; everything else runs the full
+closure.
 """
 import gc
 import os
@@ -81,20 +83,18 @@ def solve(pool, n2, m, budget, fallback):
     for x in range(0, n2, 2):
         if val[x] or val[X[x]]:
             continue
-        if fast:
-            L = pool[x]
-            if not L:
+        L = pool[x]
+        if not L or not pool[x + 1]:
+            continue
+        if fast and len(L) == 1:
+            w = L[0]
+            if val[w]:
                 val[x] = 1
                 continue
-            if len(L) == 1:
-                w = L[0]
-                if val[w]:
-                    val[x] = 1
-                    continue
-                if not val[X[w]] and not pool[w] and w != X[x]:
-                    val[x] = 1
-                    val[w] = 1
-                    continue
+            if not val[X[w]] and not pool[w] and w != X[x]:
+                val[x] = 1
+                val[w] = 1
+                continue
         val[x] = 1
         tr = [x]
         dead = False
