@@ -7,12 +7,17 @@ A successful closure is committed; a failed one forces its negation; two
 failed closures on one variable prove UNSAT.  A global visit budget charged on
 failures bounds the work, past which the linear Tarjan pass decides.
 
-Parsing keeps a 16 KB sliding token window, so only a few thousand token
-objects are alive at once.  Clause tokens are resolved by one C-level
-map(dict.__getitem__) and paired with zip(it, it), so the clause pass has no
-per-token branches.  A variable with no outgoing edge is committed at once,
-and a one-edge closure whose target has none is committed without building a
-trace list; everything else runs the full closure.
+Dense instances (N >= 500 and M >= 3*N) first build only the first 1.5*N
+clauses.  A random dense 2-SAT formula is already contradictory there; if that
+prefix is UNSAT the remaining clauses are skipped without building their edges.
+A SAT prefix costs only the partial solve, because those clauses must be built
+for the full pass.
+
+Parsing keeps a 16 KB sliding token window.  Clause tokens are resolved by one
+C-level map(dict.__getitem__) and paired with zip(it, it), so the clause pass
+has no per-token branches.  A variable with no outgoing edge is committed at
+once, and a one-edge closure whose target has none is committed without
+building a trace list; everything else runs the full closure.
 """
 import gc
 import os
@@ -25,6 +30,7 @@ GET = TOK.__getitem__
 XOR = []
 BUDGET = 120000
 CH = 16384
+PREFIX_BUDGET = 20000
 
 
 def tarjan(adj, n2):
@@ -65,6 +71,70 @@ def tarjan(adj, n2):
         if comp[x] == comp[x + 1]:
             return False
     return True
+
+
+def solve(pool, n2, m, budget, fallback):
+    """Bounded EIS.  Returns (True/False/-1, budget); -1 means budget spent."""
+    val = [0] * n2
+    X = XOR
+    fast = m < (n2 >> 1)
+    for x in range(0, n2, 2):
+        if val[x] or val[X[x]]:
+            continue
+        if fast:
+            L = pool[x]
+            if not L:
+                val[x] = 1
+                continue
+            if len(L) == 1:
+                w = L[0]
+                if val[w]:
+                    val[x] = 1
+                    continue
+                if not val[X[w]] and not pool[w] and w != X[x]:
+                    val[x] = 1
+                    val[w] = 1
+                    continue
+        val[x] = 1
+        tr = [x]
+        dead = False
+        for u in tr:
+            for w in pool[u]:
+                if val[w]:
+                    continue
+                if val[X[w]]:
+                    dead = True
+                    break
+                val[w] = 1
+                tr.append(w)
+            if dead:
+                break
+        if dead:
+            budget -= len(tr)
+            if budget < 0:
+                if fallback:
+                    return tarjan(pool, n2), budget
+                return -1, budget
+            for u in tr:
+                val[u] = 0
+            y = X[x]
+            val[y] = 1
+            tr = [y]
+            dead = False
+            for u in tr:
+                for w in pool[u]:
+                    if val[w]:
+                        continue
+                    if val[X[w]]:
+                        dead = True
+                        break
+                    val[w] = 1
+                    tr.append(w)
+                if dead:
+                    break
+            if dead:
+                return False, budget
+    return True, budget
 
 
 def main():
@@ -133,98 +203,59 @@ def main():
             neg.extend([pool[i ^ 1] for i in range(len(neg), n2)])
             XOR.extend([i ^ 1 for i in range(len(XOR), n2)])
         N = neg
-        rem = m + m
-        carry = None
-        while rem:
-            if pos >= len(buf):
-                if not fill():
-                    break
-            avail = len(buf) - pos
-            take = rem if rem < avail else avail
-            end = pos + take
-            st = pos
-            if carry is not None:
-                a = GET(carry)
-                b = GET(buf[pos])
-                N[a].append(b)
-                N[b].append(a)
-                st = pos + 1
-                carry = None
-            if end > st:
-                seg = buf[st:end]
-                if len(seg) & 1:
-                    carry = seg.pop()
-                it = map(GET, seg)
-                for a, b in zip(it, it):
+        half = n + (n >> 1)
+        staged = n >= 500 and m >= n + n + n
+        stages = (half, m - half) if staged else (m,)
+        ok = True
+        for si in range(len(stages)):
+            rem = stages[si] + stages[si]
+            carry = None
+            while rem:
+                if pos >= len(buf):
+                    if not fill():
+                        break
+                avail = len(buf) - pos
+                take = rem if rem < avail else avail
+                end = pos + take
+                st = pos
+                if carry is not None:
+                    a = GET(carry)
+                    b = GET(buf[pos])
                     N[a].append(b)
                     N[b].append(a)
-            pos = end
-            rem -= take
+                    st = pos + 1
+                    carry = None
+                if end > st:
+                    seg = buf[st:end]
+                    if len(seg) & 1:
+                        carry = seg.pop()
+                    it = map(GET, seg)
+                    for a, b in zip(it, it):
+                        N[a].append(b)
+                        N[b].append(a)
+                pos = end
+                rem -= take
+            if staged and si == 0:
+                sub, _ = solve(pool, n2, half, PREFIX_BUDGET, False)
+                if sub == 0:
+                    ok = False
+                    break
+        if not ok:
+            rem = (m - half) + (m - half)
+            while rem:
+                if pos >= len(buf):
+                    if not fill():
+                        break
+                avail = len(buf) - pos
+                take = rem if rem < avail else avail
+                pos += take
+                rem -= take
+            for q in pool[:n2]:
+                q.clear()
+            out.append("UNSAT")
+            continue
 
-        ok = True
-        if budget > 0:
-            val = [0] * n2
-            X = XOR
-            fast = m < n
-            for x in range(0, n2, 2):
-                if val[x] or val[X[x]]:
-                    continue
-                if fast:
-                    L = pool[x]
-                    if not L:
-                        val[x] = 1
-                        continue
-                    if len(L) == 1:
-                        w = L[0]
-                        if val[w]:
-                            val[x] = 1
-                            continue
-                        if not val[X[w]] and not pool[w] and w != X[x]:
-                            val[x] = 1
-                            val[w] = 1
-                            continue
-                val[x] = 1
-                tr = [x]
-                dead = False
-                for u in tr:
-                    for w in pool[u]:
-                        if val[w]:
-                            continue
-                        if val[X[w]]:
-                            dead = True
-                            break
-                        val[w] = 1
-                        tr.append(w)
-                    if dead:
-                        break
-                if dead:
-                    budget -= len(tr)
-                    if budget < 0:
-                        ok = tarjan(pool, n2)
-                        break
-                    for u in tr:
-                        val[u] = 0
-                    y = X[x]
-                    val[y] = 1
-                    tr = [y]
-                    dead = False
-                    for u in tr:
-                        for w in pool[u]:
-                            if val[w]:
-                                continue
-                            if val[X[w]]:
-                                dead = True
-                                break
-                            val[w] = 1
-                            tr.append(w)
-                        if dead:
-                            break
-                    if dead:
-                        ok = False
-                        break
-        else:
-            ok = tarjan(pool, n2)
-
+        ok, budget = solve(pool, n2, m, budget, True)
         for q in pool[:n2]:
             q.clear()
         out.append("SAT" if ok else "UNSAT")
