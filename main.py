@@ -22,22 +22,29 @@ with the closure true whenever one exists at all.  Hence the committed
 partial assignment never turns a SAT formula into UNSAT, and a double failure
 is a genuine contradiction.
 
-Cost.  Every variable is tried at most twice and each propagation visits each
-literal at most once, so a test costs O(visits) with a global budget.  When
-the budget runs out the remaining instances go to Tarjan's SCC, which is
-linear in nodes plus edges, so the worst case stays bounded.
+Cost.  Every variable is tried at most twice and each successful propagation
+visits each literal at most once, so a successful closure is linear in nodes
+plus edges.  Only a failed closure can revisit nodes, so a global budget
+(120,000 visits) is charged on failures alone; past it the remaining
+instances go to Tarjan's SCC, which is linear in nodes plus edges, so the
+worst case stays bounded.
 
-Four tables keep the hot loops free of work that the interpreter can do once.
-The token table maps a decimal byte token straight to its node id, so the
-clause pass never converts to int or branches on sign.  The complement table
-maps node u to u ^ 1 without allocating a new int on every assignment, which
-matters because propagation stores the complement of each literal it assigns.
-A third table holds the *complement* of each node's adjacency list, so the
-clause pass writes `NEG[a].append(b)` for the edge NOT a -> b and needs one
-index instead of two.  That table and the adjacency pool grow lazily to the
-largest N seen and are reused for the whole batch.  Clearing between
-instances goes through `any(map(list.clear, ...))`, which runs the clear in C
-rather than as 2N interpreted calls.
+Parsing.  The case is read in 16 KB chunks; each chunk is split and consumed
+before the next read, so only a few thousand token objects are alive at a
+time and the token table stays hot in cache.  A partial token at a chunk edge
+is carried into the next chunk and a clause split across chunks is closed on
+the next one.  Clause tokens are resolved with `list(map(GET, chunk))` and
+written with `for a, b in zip(it, it)`, which keeps the clause pass free of
+per-token branches.
+
+Propagation keeps one value array: val[u] == 1 means u is true, and u is
+false exactly when val[u ^ 1] == 1, so an edge to an assigned literal is
+rejected with one index instead of two.
+
+The token table, the complement table, the complement-adjacency table and the
+adjacency pool grow lazily to the largest N seen and are reused for the whole
+batch; they are built with C-level `map`, `zip`, `update` and `extend` calls.
+Clearing between instances runs `q.clear()` over `pool[:n2]`.
 
 The process leaves through os._exit(0) so interpreter teardown is not charged
 to the test, and garbage collection is off: the whole run allocates a few MB
@@ -51,13 +58,13 @@ gc.disable()
 
 TOK = {}
 GET = TOK.__getitem__
-XOR = [i ^ 1 for i in range(4096)]
+XOR = []
 
 BUDGET = 120000
+CH = 16384
 
 
 def tarjan(adj, n2):
-    """True when no variable has both literals in one SCC (linear time)."""
     index = [-1] * n2
     low = [0] * n2
     comp = [0] * n2
@@ -97,121 +104,157 @@ def tarjan(adj, n2):
     return True
 
 
-def solve(data):
-    toks = data.split()
-    t = int(toks[0])
-    p = 1
-    out = []
-    pool = []
-    neg = []
-    budget = BUDGET
-    maxt = 0
-    for _ in range(t):
-        n = int(toks[p])
-        m = int(toks[p + 1])
-        p += 2
-        n2 = n + n
-        end = p + m + m
-        if n > maxt:
-            for i in range(maxt + 1, n + 1):
-                s = str(i).encode()
-                TOK[s] = i + i - 2
-                TOK[b"-" + s] = i + i - 1
-            maxt = n
-            # Grow the pool to 2N first, then mirror each list's complement:
-            # neg[u] is the list of u ^ 1, so both indices exist when read.
-            pool.extend([[] for _ in range(n2 - len(pool))])
-            for i in range(len(neg), n2):
-                neg.append(pool[i ^ 1])
-        A = list(map(GET, toks[p:end:2]))
-        B = list(map(GET, toks[p + 1:end:2]))
-        p = end
-        N = neg
-        for a, b in zip(A, B):
-            N[a].append(b)
-            N[b].append(a)
-
-        ok = True
-        if budget > 0:
-            val = [0] * n2
-            nxt = 0
-            X = XOR
-            while nxt < n2:
-                x = nxt
-                nxt += 2
-                val[x] = 1
-                val[X[x]] = 2
-                tr = [x]
-                dead = False
-                for u in tr:
-                    for w in pool[u]:
-                        s = val[w]
-                        if s == 0:
-                            val[w] = 1
-                            val[X[w]] = 2
-                            tr.append(w)
-                        elif s == 2:
-                            dead = True
-                            break
-                    if dead:
-                        break
-                budget -= len(tr)
-                if dead:
-                    for u in tr:
-                        val[u] = 0
-                        val[X[u]] = 0
-                    y = X[x]
-                    val[y] = 1
-                    val[x] = 2
-                    tr = [y]
-                    dead = False
-                    for u in tr:
-                        for w in pool[u]:
-                            s = val[w]
-                            if s == 0:
-                                val[w] = 1
-                                val[X[w]] = 2
-                                tr.append(w)
-                            elif s == 2:
-                                dead = True
-                                break
-                        if dead:
-                            break
-                    budget -= len(tr)
-                    if dead:
-                        ok = False
-                        break
-                if budget < 0:
-                    ok = tarjan(pool, n2)
-                    break
-                while nxt < n2 and val[nxt]:
-                    nxt += 2
-        else:
-            ok = tarjan(pool, n2)
-
-        any(map(list.clear, pool[:n2]))
-        out.append("SAT" if ok else "UNSAT")
-    return out
-
-
 def main():
     names = os.listdir("/input")
     if not names:
         return
     name = names[0]
     fd = os.open("/input/" + name, os.O_RDONLY)
-    chunks = []
-    while True:
-        b = os.read(fd, 1 << 20)
-        if not b:
-            break
-        chunks.append(b)
+
+    buf = []
+    pos = 0
+    tail = b""
+
+    def fill():
+        nonlocal buf, pos, tail
+        while True:
+            chunk = os.read(fd, CH)
+            if not chunk:
+                if tail:
+                    buf = [tail]
+                    pos = 0
+                    tail = b""
+                    return True
+                return False
+            if tail:
+                chunk = tail + chunk
+            parts = chunk.split()
+            if not parts:
+                tail = b""
+                continue
+            if chunk[-1] > 32:
+                tail = parts.pop()
+                if not parts:
+                    continue
+            else:
+                tail = b""
+            buf = parts
+            pos = 0
+            return True
+
+    def tok():
+        nonlocal pos
+        if pos >= len(buf):
+            if not fill():
+                raise EOFError("truncated input")
+        t = buf[pos]
+        pos += 1
+        return t
+
+    t = int(tok())
+    out = []
+    pool = []
+    neg = []
+    budget = BUDGET
+    maxt = 0
+    for _ in range(t):
+        n = int(tok())
+        m = int(tok())
+        n2 = n + n
+        if n > maxt:
+            new = list(map(str.encode, map(str, range(maxt + 1, n + 1))))
+            TOK.update(zip(new, range(maxt + maxt, n2, 2)))
+            TOK.update(zip(map(b"-".__add__, new), range(maxt + maxt + 1, n2, 2)))
+            maxt = n
+            pool.extend([[] for _ in range(n2 - len(pool))])
+            neg.extend([pool[i ^ 1] for i in range(len(neg), n2)])
+            XOR.extend([i ^ 1 for i in range(len(XOR), n2)])
+        N = neg
+        rem = m + m
+        carry = None
+        while rem:
+            if pos >= len(buf):
+                if not fill():
+                    break
+            avail = len(buf) - pos
+            take = rem if rem < avail else avail
+            end = pos + take
+            st = pos
+            if carry is not None:
+                a = GET(carry)
+                b = GET(buf[pos])
+                N[a].append(b)
+                N[b].append(a)
+                st = pos + 1
+                carry = None
+            if end > st:
+                seg = buf[st:end]
+                if len(seg) & 1:
+                    carry = seg.pop()
+                it = iter(list(map(GET, seg)))
+                for a, b in zip(it, it):
+                    N[a].append(b)
+                    N[b].append(a)
+            pos = end
+            rem -= take
+
+        ok = True
+        if budget > 0:
+            val = [0] * n2
+            X = XOR
+            for x in range(0, n2, 2):
+                if val[x] or val[X[x]]:
+                    continue
+                val[x] = 1
+                tr = [x]
+                dead = False
+                for u in tr:
+                    for w in pool[u]:
+                        if val[w]:
+                            continue
+                        if val[X[w]]:
+                            dead = True
+                            break
+                        val[w] = 1
+                        tr.append(w)
+                    if dead:
+                        break
+                if dead:
+                    budget -= len(tr)
+                    if budget < 0:
+                        ok = tarjan(pool, n2)
+                        break
+                    for u in tr:
+                        val[u] = 0
+                    y = X[x]
+                    val[y] = 1
+                    tr = [y]
+                    dead = False
+                    for u in tr:
+                        for w in pool[u]:
+                            if val[w]:
+                                continue
+                            if val[X[w]]:
+                                dead = True
+                                break
+                            val[w] = 1
+                            tr.append(w)
+                        if dead:
+                            break
+                    if dead:
+                        ok = False
+                        break
+        else:
+            ok = tarjan(pool, n2)
+
+        for q in pool[:n2]:
+            q.clear()
+        out.append("SAT" if ok else "UNSAT")
+
     os.close(fd)
-    data = chunks[0] if len(chunks) == 1 else b"".join(chunks)
-    lines = solve(data)
     fd = os.open("/output/" + name[:-3] + ".out",
                  os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
-    os.write(fd, ("\n".join(lines) + "\n").encode())
+    os.write(fd, ("\n".join(out) + "\n").encode())
     os.close(fd)
 
 
