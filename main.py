@@ -1,25 +1,20 @@
 """2-SAT batch solver: one SAT/UNSAT line per instance.
 
-Method: Even-Itai-Shamir bounded propagation with rollback, Tarjan SCC as a
-bounded fallback.  Literal v is node 2*(v-1) for v>0 and 2*(-v-1)+1 for v<0,
-so the complement is node^1 and clause (a OR b) adds NOT a -> b, NOT b -> a.
-A successful closure is committed; a failed one forces its negation; two
-failed closures on one variable prove UNSAT.  A global visit budget charged on
-failures bounds the work, past which the linear Tarjan pass decides.
+EIS propagation with rollback and Tarjan fallback.  Literal v is node
+2*(v-1) for v>0 and 2*(-v-1)+1 for v<0, so the complement is x+1 for an
+even node x and w^1 in general.  A successful closure is committed; a failed
+one forces its negation; two failures prove UNSAT.  Failures charge a global
+visit budget, past which Tarjan decides.
 
-Dense instances (N >= 500 and M >= 3*N) first build only the first 1.5*N
-clauses.  A random dense 2-SAT formula is already contradictory there; if that
-prefix is UNSAT the remaining clauses are skipped without building their edges.
-A SAT prefix costs only the partial solve, because those clauses must be built
-for the full pass.
+Sparse instances (N >= 500, M < N) track unit clauses during ingest; a
+contradictory unit pair skips the rest of the instance, and an active-variable
+list avoids scanning empty implication pairs.  Dense instances (N >= 500,
+M >= 3N) first build 1.5N clauses, or 1.25N when M >= 5N; an UNSAT prefix
+skips the remaining edges.
 
-Parsing keeps a 16 KB sliding token window.  Clause tokens are resolved by one
-C-level map(dict.__getitem__) and paired with zip(it, it), so the clause pass
-has no per-token branches.  If either side of a variable's implication pair has
-no outgoing edge, skew symmetry makes one literal pure and its negation
-unreachable, so the pair is skipped.  A one-edge closure whose target has none
-is committed without building a trace list; everything else runs the full
-closure.
+Parsing uses a 16 KB sliding token window.  Clause tokens are resolved by one
+C-level map(dict.__getitem__) and paired with zip(it, it).  Growth uses slice
+reversal for the complement table; clearing walks the pooled lists.
 """
 import gc
 import os
@@ -29,7 +24,6 @@ gc.disable()
 
 TOK = {}
 GET = TOK.__getitem__
-XOR = []
 BUDGET = 120000
 CH = 16384
 PREFIX_BUDGET = 20000
@@ -75,13 +69,16 @@ def tarjan(adj, n2):
     return True
 
 
-def solve(pool, n2, m, budget, fallback):
+def solve(pool, n2, m, budget, fallback, allow_active=True):
     """Bounded EIS.  Returns (True/False/-1, budget); -1 means budget spent."""
     val = [0] * n2
-    X = XOR
     fast = m < (n2 >> 1)
-    for x in range(0, n2, 2):
-        if val[x] or val[X[x]]:
+    if fast and allow_active:
+        xs = [x for x in range(0, n2, 2) if pool[x] and pool[x + 1]]
+    else:
+        xs = range(0, n2, 2)
+    for x in xs:
+        if val[x] or val[x + 1]:
             continue
         L = pool[x]
         if not L or not pool[x + 1]:
@@ -91,7 +88,7 @@ def solve(pool, n2, m, budget, fallback):
             if val[w]:
                 val[x] = 1
                 continue
-            if not val[X[w]] and not pool[w] and w != X[x]:
+            if not val[w ^ 1] and not pool[w] and w != x + 1:
                 val[x] = 1
                 val[w] = 1
                 continue
@@ -102,7 +99,7 @@ def solve(pool, n2, m, budget, fallback):
             for w in pool[u]:
                 if val[w]:
                     continue
-                if val[X[w]]:
+                if val[w ^ 1]:
                     dead = True
                     break
                 val[w] = 1
@@ -117,7 +114,7 @@ def solve(pool, n2, m, budget, fallback):
                 return -1, budget
             for u in tr:
                 val[u] = 0
-            y = X[x]
+            y = x + 1
             val[y] = 1
             tr = [y]
             dead = False
@@ -125,7 +122,7 @@ def solve(pool, n2, m, budget, fallback):
                 for w in pool[u]:
                     if val[w]:
                         continue
-                    if val[X[w]]:
+                    if val[w ^ 1]:
                         dead = True
                         break
                     val[w] = 1
@@ -199,11 +196,21 @@ def main():
             TOK.update(zip(new, range(maxt + maxt, n2, 2)))
             TOK.update(zip(map(b"-".__add__, new), range(maxt + maxt + 1, n2, 2)))
             maxt = n
-            pool.extend([[] for _ in range(n2 - len(pool))])
-            neg.extend([pool[i ^ 1] for i in range(len(neg), n2)])
-            XOR.extend([i ^ 1 for i in range(len(XOR), n2)])
+            k = n2 - len(pool)
+            pool.extend([[] for _ in range(k)])
+            old = len(neg)
+            if k >= 2048:
+                neg.extend([None] * k)
+                neg[old::2] = pool[old + 1::2]
+                neg[old + 1::2] = pool[old::2]
+            else:
+                neg.extend([pool[i ^ 1] for i in range(old, n2)])
         N = neg
-        half = n + (n >> 1)
+        track = n >= 500 and m < n
+        unit = False
+        forced = {}
+        bad = False
+        half = n + (n >> 2) if m >= n + n + n + n + n else n + (n >> 1)
         staged = n >= 500 and m >= n + n + n
         stages = (half, m - half) if staged else (m,)
         ok = True
@@ -218,11 +225,25 @@ def main():
                 take = rem if rem < avail else avail
                 end = pos + take
                 st = pos
+                if bad:
+                    pos = end
+                    rem -= take
+                    continue
                 if carry is not None:
                     a = GET(carry)
                     b = GET(buf[pos])
-                    N[a].append(b)
-                    N[b].append(a)
+                    if track and a == b:
+                        unit = True
+                        v = a >> 1
+                        s = a & 1
+                        old = forced.get(v)
+                        if old is None:
+                            forced[v] = s
+                        elif old != s:
+                            bad = True
+                    if not bad:
+                        N[a].append(b)
+                        N[b].append(a)
                     st = pos + 1
                     carry = None
                 if end > st:
@@ -230,33 +251,52 @@ def main():
                     if len(seg) & 1:
                         carry = seg.pop()
                     it = map(GET, seg)
-                    for a, b in zip(it, it):
-                        N[a].append(b)
-                        N[b].append(a)
+                    if track:
+                        for a, b in zip(it, it):
+                            if a == b:
+                                unit = True
+                                v = a >> 1
+                                s = a & 1
+                                old = forced.get(v)
+                                if old is None:
+                                    forced[v] = s
+                                elif old != s:
+                                    bad = True
+                                    break
+                            N[a].append(b)
+                            N[b].append(a)
+                    else:
+                        for a, b in zip(it, it):
+                            N[a].append(b)
+                            N[b].append(a)
                 pos = end
                 rem -= take
+            if bad:
+                ok = False
+                continue
             if staged and si == 0:
                 sub, _ = solve(pool, n2, half, PREFIX_BUDGET, False)
                 if sub == 0:
                     ok = False
                     break
         if not ok:
-            rem = (m - half) + (m - half)
-            while rem:
-                if pos >= len(buf):
-                    if not fill():
-                        break
-                avail = len(buf) - pos
-                take = rem if rem < avail else avail
-                pos += take
-                rem -= take
-            for q in pool[:n2]:
+            if not bad:
+                rem = (m - half) + (m - half)
+                while rem:
+                    if pos >= len(buf):
+                        if not fill():
+                            break
+                    avail = len(buf) - pos
+                    take = rem if rem < avail else avail
+                    pos += take
+                    rem -= take
+            for q in pool:
                 q.clear()
             out.append("UNSAT")
             continue
 
-        ok, budget = solve(pool, n2, m, budget, True)
-        for q in pool[:n2]:
+        ok, budget = solve(pool, n2, m, budget, True, not unit)
+        for q in pool:
             q.clear()
         out.append("SAT" if ok else "UNSAT")
 
